@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_item_personal"
+    android:orientation="horizontal"
+    android:paddingStart="16dp"
+    android:paddingEnd="16dp"
+    android:paddingTop="14dp"
+    android:paddingBottom="14dp"
+    android:layout_marginStart="12dp"
+    android:layout_marginEnd="12dp"
+    android:layout_marginTop="8dp">
+
+    <!-- Cédula -->
+    <TextView
+        android:id="@+id/tvCedula"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:textColor="#1A3A5C"
+        android:textSize="13sp"
+        android:textStyle="bold"
+        android:text="12345678" />
+
+    <!-- Nombre -->
+    <TextView
+        android:id="@+id/tvNombre"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="2"
+        android:textColor="#374151"
+        android:textSize="13sp"
+        android:text="Nombre Apellido" />
+
+    <!-- Botón eliminar -->
+    <ImageButton
+        android:id="@+id/btnEliminar"
+        android:layout_width="32dp"
+        android:layout_height="32dp"
+        android:background="@drawable/bg_delete_button"
+        android:src="@drawable/ic_delete"
+        android:scaleType="centerInside"
+        android:padding="7dp"
+        android:contentDescription="Eliminar" />
+
+</LinearLayout>
