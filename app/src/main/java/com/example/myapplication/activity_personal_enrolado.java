@@ -14,6 +14,7 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.List;
 
 public class activity_personal_enrolado extends AppCompatActivity {
@@ -24,6 +25,7 @@ public class activity_personal_enrolado extends AppCompatActivity {
     private DatabaseHelper dbHelper;
     private PersonalAdapter adapter;
     private List<PersonalModel> listaPersonal;
+    private Calendar calendar = Calendar.getInstance();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -52,8 +54,13 @@ public class activity_personal_enrolado extends AppCompatActivity {
         listaPersonal.clear();
 
         SQLiteDatabase db = dbHelper.getReadableDatabase();
-        Cursor cursor = db.rawQuery("SELECT cedula, nombre FROM users", null);
-
+        int hora = calendar.get(Calendar.HOUR_OF_DAY);
+        Cursor cursor;
+        if (hora > 8 && hora<18) {
+            cursor = db.rawQuery("SELECT cedula, nombre FROM users", null);
+        }else {
+            cursor = db.rawQuery("SELECT cedula, nombre FROM users2", null);
+        }
         while (cursor.moveToNext()) {
             String cedula = cursor.getString(0);
             String nombre = cursor.getString(1);
@@ -88,7 +95,12 @@ public class activity_personal_enrolado extends AppCompatActivity {
 
     private void eliminarPersonal(String cedula, int position) {
         SQLiteDatabase db = dbHelper.getWritableDatabase();
-        db.delete("users", "cedula = ?", new String[]{cedula});
+        int hora = calendar.get(Calendar.HOUR_OF_DAY);
+        if (hora > 8 && hora<18) {
+            db.delete("users", "cedula = ?", new String[]{cedula});
+        }else {
+            db.delete("users2", "cedula = ?", new String[]{cedula});
+        }
         db.close();
 
         listaPersonal.remove(position);

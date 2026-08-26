@@ -66,6 +66,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
+import java.util.Calendar;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -99,9 +100,17 @@ public class MainActivity extends AppCompatActivity {
     private Interpreter tflite;
     private DatabaseHelper dbHelper;
     private int consecutivo=0;
+    private Rect ultimoFaceRect = null;
     private boolean isEnrolling = false;
     private int captureCount = 0;
-    private float[][] embeddingsBuffer = new float[4][192];
+    private static final String[] instrucciones = {
+            "Mira directo a la cámara",
+            "Gira levemente a la izquierda",
+            "Gira levemente a la derecha",
+            "Inclina levemente la cabeza"
+    };
+    private int frameCount = 0;
+    private float[][] embeddingsBuffer = new float[4][512];
     private FaceGuideOverlay faceGuideOverlay;
 
     private Funsiones funsion=new Funsiones();
@@ -116,6 +125,15 @@ public class MainActivity extends AppCompatActivity {
 
     private AlertDialog loadingDialog;
 
+    private Calendar calendar = Calendar.getInstance();
+
+    FaceDetectorOptions options = new FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+            .enableTracking()
+            .build();
+
 
     private final ImageAnalysis.Analyzer faceAnalyzer = imageProxy -> {
         @SuppressWarnings("UnsafeOptInUsageError")
@@ -128,32 +146,77 @@ public class MainActivity extends AppCompatActivity {
 
             faceDetector.process(image)
                     .addOnSuccessListener(faces -> {
+                        if (faces.size() > 1) {
+                            ultimoFaceRect = null;
+                            faceGuideOverlay.setFaceRect(null, 0, 0);
+                            faceGuideOverlay.setDosCara(true);
+                            imageProxy.close();
+                            return;
+                        }
+                        faceGuideOverlay.setDosCara(false);
+
                         if (!faces.isEmpty()) {
-                            for (Face face : faces) {
-                                Rect bounds = face.getBoundingBox();
-                                float scaleX = (float) faceGuideOverlay.getWidth()  / imageProxy.getWidth();
-                                float scaleY = (float) faceGuideOverlay.getHeight() / imageProxy.getHeight();
+                            Face face = faces.get(0); // solo el primer rostro
+                            Rect bounds = face.getBoundingBox();
 
-                                Rect scaledBounds = new Rect(
-                                        (int)(bounds.left   * scaleX),
-                                        (int)(bounds.top    * scaleY),
-                                        (int)(bounds.right  * scaleX),
-                                        (int)(bounds.bottom * scaleY)
-                                );
+                            float scaleX = (float) faceGuideOverlay.getWidth()  / imageProxy.getWidth();
+                            float scaleY = (float) faceGuideOverlay.getHeight() / imageProxy.getHeight();
 
-                                if (funsion.isInsideOval(scaledBounds,faceGuideOverlay)) {
-                                    faceGuideOverlay.setFaceInside(true);
-                                } else {
-                                    faceGuideOverlay.setFaceInside(false);
-                                }
+                            Rect scaledBounds = new Rect(
+                                    (int)(bounds.left   * scaleX),
+                                    (int)(bounds.top    * scaleY),
+                                    (int)(bounds.right  * scaleX),
+                                    (int)(bounds.bottom * scaleY)
+                            );
+
+                            // ── Validar que el rostro esté de frente ──────────────────
+                            // headEulerAngleY: rotación horizontal (-izq / +der)
+                            // headEulerAngleX: inclinación arriba/abajo
+                            float angleY = face.getHeadEulerAngleY(); // izq/der
+                            float angleX = face.getHeadEulerAngleX(); // arriba/abajo
+
+                            boolean deFrente = Math.abs(angleY) < 22f   // máx 20° a los lados
+                                    && Math.abs(angleX) < 18f;  // máx 15° arriba/abajo
+
+                            if (deFrente) {
+                                ultimoFaceRect = scaledBounds;
+                                faceGuideOverlay.setFaceRect(scaledBounds, angleY, angleX); // ← 3 parámetros
+                            } else {
+                                ultimoFaceRect = null;
+                                faceGuideOverlay.setFaceGirado(angleY);
                             }
+
+                            runOnUiThread(() -> {
+                                frameCount++;
+                                if (frameCount % 10 == 0) {
+                                    Bitmap previewBmp = previewView.getBitmap();
+                                    if (previewBmp != null) {
+                                        // Escalar el faceRect al tamaño del bitmap del preview
+                                        Rect rectEscalado = null;
+                                        if (ultimoFaceRect != null && previewBmp.getWidth() > 0) {
+                                            float sx = previewBmp.getWidth()  / (float) faceGuideOverlay.getWidth();
+                                            float sy = previewBmp.getHeight() / (float) faceGuideOverlay.getHeight();
+                                            rectEscalado = new Rect(
+                                                    (int)(ultimoFaceRect.left   * sx),
+                                                    (int)(ultimoFaceRect.top    * sy),
+                                                    (int)(ultimoFaceRect.right  * sx),
+                                                    (int)(ultimoFaceRect.bottom * sy)
+                                            );
+                                        }
+                                        String luzStatus = funsion.validarIluminacion(previewBmp, rectEscalado);
+                                        faceGuideOverlay.setAdvertenciaLuz(luzStatus);
+                                        previewBmp.recycle();
+                                    }
+                                }
+                            });
+
                         } else {
-                            faceGuideOverlay.setFaceInside(false);
+                            faceGuideOverlay.setFaceRect(null,0,0);
                         }
                         imageProxy.close();
                     })
                     .addOnFailureListener(e -> {
-                        faceGuideOverlay.setFaceInside(false);
+                        faceGuideOverlay.setFaceRect(null,0,0);
                         imageProxy.close();
                     });
         } else {
@@ -169,62 +232,61 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        //  PRIMERO — inicializar TODAS las vistas
+        previewView      = findViewById(R.id.previewView);
+        faceGuideOverlay = findViewById(R.id.faceGuideOverlay);
+        ImageButton btnCapture = findViewById(R.id.btnCapture);
+        LinearLayout btnVolver = findViewById(R.id.btnVolver);
+
+        //  SEGUNDO — inicializar servicios
+        dbHelper            = new DatabaseHelper(this);
+        fusedLocationClient = LocationServices.getFusedLocationProviderClient(this);
+        cameraExecutor      = Executors.newSingleThreadExecutor();
+        loadModel();
+
+        //  TERCERO — ahora sí la lógica de modo (faceGuideOverlay ya no es null)
         String modo = getIntent().getStringExtra("modo");
         if ("marcacion".equals(modo)) {
-            isEnrolling = false; // modo reconocimiento directo
+            isEnrolling = false;
+            faceGuideOverlay.setModoEnrolar(false);
             Toast.makeText(this, "Modo Marcación activo", Toast.LENGTH_SHORT).show();
-        }else{
-            isEnrolling = true;
+        } else {
+            isEnrolling  = true;
             captureCount = 0;
-            nombre="";
-            cedulaU="";
+            nombre       = "";
+            cedulaU      = "";
+            faceGuideOverlay.setModoEnrolar(true);
+            faceGuideOverlay.setCaptureCount(0);
             pedirNombre();
             Toast.makeText(this, "Modo Enrolar: toma 4 fotos", Toast.LENGTH_SHORT).show();
         }
 
-        previewView = findViewById(R.id.previewView);
-        dbHelper = new DatabaseHelper(this);//inicializa la base de datos
-        ImageButton btnCapture = findViewById(R.id.btnCapture);
-        LinearLayout btnVolver = findViewById(R.id.btnVolver);
-        faceGuideOverlay = findViewById(R.id.faceGuideOverlay);
-        fusedLocationClient = LocationServices.getFusedLocationProviderClient(this);
-        loadModel();
+        //  CUARTO — detector de rostros
+        faceDetector = FaceDetection.getClient(options);
 
-        // Executor para análisis de imágenes
-        cameraExecutor = Executors.newSingleThreadExecutor();
-
+        //  QUINTO — permisos y cámara
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
                 != PackageManager.PERMISSION_GRANTED) {
-
             ActivityCompat.requestPermissions(this,
-                    new String[]{Manifest.permission.CAMERA},
-                    CAMERA_PERMISSION_CODE);
+                    new String[]{Manifest.permission.CAMERA}, CAMERA_PERMISSION_CODE);
         } else {
             startCamera();
         }
 
-        // Inicializar detector de rostros (ML Kit)
-        FaceDetectorOptions options =
-                new FaceDetectorOptions.Builder()
-                        .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE) // más preciso
-                        .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
-                        .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-                        .enableTracking() // ayuda a seguir rostros y evitar duplicados
-                        .build();
-        faceDetector = FaceDetection.getClient(options);
-
-
-        btnCapture.setOnClickListener(v ->{
-            imageAnalysis.clearAnalyzer(); // pausa overlay
+        //  SEXTO — listeners de botones
+        btnCapture.setOnClickListener(v -> {
+            if (!faceGuideOverlay.isFaceInside()) {
+                Toast.makeText(this, "Ubica bien tu rostro antes de capturar",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            imageAnalysis.clearAnalyzer();
             takePhoto();
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                imageAnalysis.setAnalyzer(cameraExecutor, faceAnalyzer); // reanuda overlay
-            }, 500);
-
-
+            new Handler(Looper.getMainLooper()).postDelayed(() ->
+                    imageAnalysis.setAnalyzer(cameraExecutor, faceAnalyzer), 500);
         });
-        btnVolver.setOnClickListener(v -> finish()); // ← cierra y vuelve al menú
 
+        btnVolver.setOnClickListener(v -> finish());
     }
 
     private void startCamera() {
@@ -255,34 +317,78 @@ public class MainActivity extends AppCompatActivity {
 
                         faceDetector.process(image)
                                 .addOnSuccessListener(faces -> {
+                                    if (faces.size() > 1) {
+                                        ultimoFaceRect = null;
+                                        faceGuideOverlay.setFaceRect(null, 0, 0);
+                                        faceGuideOverlay.setDosCara(true);
+                                        imageProxy.close();
+                                        return;
+                                    }
+                                    faceGuideOverlay.setDosCara(false);
                                     if (!faces.isEmpty()) {
-                                        for (Face face : faces) {
-                                            Rect bounds = face.getBoundingBox();
-                                            float scaleX = (float) faceGuideOverlay.getWidth()  / imageProxy.getWidth();
-                                            float scaleY = (float) faceGuideOverlay.getHeight() / imageProxy.getHeight();
+                                        Face face = faces.get(0); // solo el primer rostro
+                                        Rect bounds = face.getBoundingBox();
 
-                                            Rect scaledBounds = new Rect(
-                                                    (int)(bounds.left   * scaleX),
-                                                    (int)(bounds.top    * scaleY),
-                                                    (int)(bounds.right  * scaleX),
-                                                    (int)(bounds.bottom * scaleY)
-                                            );
+                                        float scaleX = (float) faceGuideOverlay.getWidth()  / imageProxy.getWidth();
+                                        float scaleY = (float) faceGuideOverlay.getHeight() / imageProxy.getHeight();
 
+                                        Rect scaledBounds = new Rect(
+                                                (int)(bounds.left   * scaleX),
+                                                (int)(bounds.top    * scaleY),
+                                                (int)(bounds.right  * scaleX),
+                                                (int)(bounds.bottom * scaleY)
+                                        );
 
+                                        // ── Validar que el rostro esté de frente ──────────────────
+                                        // headEulerAngleY: rotación horizontal (-izq / +der)
+                                        // headEulerAngleX: inclinación arriba/abajo
+                                        float angleY = face.getHeadEulerAngleY(); // izq/der
+                                        float angleX = face.getHeadEulerAngleX(); // arriba/abajo
 
-                                            if (funsion.isInsideOval(scaledBounds,faceGuideOverlay)) {
-                                                faceGuideOverlay.setFaceInside(true);
-                                            } else {
-                                                faceGuideOverlay.setFaceInside(false);
-                                            }
+                                        boolean deFrente = Math.abs(angleY) < 22f   // máx 20° a los lados
+                                                && Math.abs(angleX) < 18f;  // máx 15° arriba/abajo
+
+                                        Log.d("ANGULO", "angleY=" + angleY + " angleX=" + angleX);
+
+                                        if (deFrente) {
+                                            ultimoFaceRect = scaledBounds;
+                                            faceGuideOverlay.setFaceRect(scaledBounds, angleY, angleX); // ← 3 parámetros
+                                        } else {
+                                            ultimoFaceRect = null;
+                                            faceGuideOverlay.setFaceGirado(angleY);
                                         }
+
+                                        runOnUiThread(() -> {
+                                            frameCount++;
+                                            if (frameCount % 30 == 0) {
+                                                Bitmap previewBmp = previewView.getBitmap();
+                                                if (previewBmp != null) {
+                                                    // Escalar el faceRect al tamaño del bitmap del preview
+                                                    Rect rectEscalado = null;
+                                                    if (ultimoFaceRect != null && previewBmp.getWidth() > 0) {
+                                                        float sx = previewBmp.getWidth()  / (float) faceGuideOverlay.getWidth();
+                                                        float sy = previewBmp.getHeight() / (float) faceGuideOverlay.getHeight();
+                                                        rectEscalado = new Rect(
+                                                                (int)(ultimoFaceRect.left   * sx),
+                                                                (int)(ultimoFaceRect.top    * sy),
+                                                                (int)(ultimoFaceRect.right  * sx),
+                                                                (int)(ultimoFaceRect.bottom * sy)
+                                                        );
+                                                    }
+                                                    String luzStatus = funsion.validarIluminacion(previewBmp, rectEscalado);
+                                                    faceGuideOverlay.setAdvertenciaLuz(luzStatus);
+                                                    previewBmp.recycle();
+                                                }
+                                            }
+                                        });
+
                                     } else {
-                                        faceGuideOverlay.setFaceInside(false);
+                                        faceGuideOverlay.setFaceRect(null,0,0);
                                     }
                                     imageProxy.close();
                                 })
                                 .addOnFailureListener(e -> {
-                                    faceGuideOverlay.setFaceInside(false);
+                                    faceGuideOverlay.setFaceRect(null,0,0);
                                     imageProxy.close();
                                 });
                     } else {
@@ -392,22 +498,46 @@ public class MainActivity extends AppCompatActivity {
                                                     bottom - top
                                             );
 
-                                            //Matrix matrix = new Matrix();
-                                            //matrix.preScale(-1f, 1f); // voltear horizontalmente
-                                            //faceBitmap = Bitmap.createBitmap(faceBitmap, 0, 0,
-                                                    //faceBitmap.getWidth(), faceBitmap.getHeight(), matrix, false);
+                                            String problemaLuz = funsion.validarIluminacion(faceBitmap, null);
+                                            if (problemaLuz != null) {
+                                                String mensajeLuz;
+                                                switch (problemaLuz) {
+                                                    case "CONTRALUZ":
+                                                        mensajeLuz = "Hay mucha luz detrás — busca una luz frontal";
+                                                        break;
+                                                    case "SOBREEXPUESTO":
+                                                        mensajeLuz = "Demasiada luz — muévete a un lugar menos iluminado";
+                                                        break;
+                                                    case "MUY_OSCURO":
+                                                        mensajeLuz = "Muy poca luz — busca un lugar más iluminado";
+                                                        break;
+                                                    default:
+                                                        mensajeLuz = "Condiciones de luz no adecuadas, intenta de nuevo";
+                                                }
+                                                runOnUiThread(() -> mostrarMensaje("Aviso", mensajeLuz, "#801010"));
 
-                                            // faceBitmap = toGrayscale(faceBitmap); // descomentá si querés
+                                                image.close();
+                                                return;
+                                            }
+
 
                                             Log.d("FACE_DEBUG", "FaceBitmap size: " + faceBitmap.getWidth() + "x" + faceBitmap.getHeight());
+                                            faceBitmap = funsion.normalizarBrillo(faceBitmap); //  corrige luz
+                                            faceBitmap = funsion.aplicarCLAHE(faceBitmap, 4, 1.5f);  // luego normaliza por zonas
+                                            //faceBitmap = funsion.normalizarParaModelo(faceBitmap);
+                                            //faceBitmap = funsion.aplicarCLAHE(faceBitmap, 8, 2.0f);
+                                            Bitmap resizedFace = resizeExacto(faceBitmap, 160);
 
-                                            Bitmap resizedFace = Bitmap.createScaledBitmap(
-                                                    faceBitmap, 112, 112, true
-                                            );
+                                            // Validar calidad antes de correr el modelo
+                                            if (!funsion.esBitmapValido(resizedFace)) {
+                                                runOnUiThread(() -> mostrarMensaje("Aviso", "Imagen con poca luz o sin nitidez, intente de nuevo", "#801010"));
+                                                image.close();
+                                                return;
+                                            }
 
                                             float[][][][] input = funsion.convertBitmapToFloat(resizedFace);
 
-                                            float[][] output = new float[1][192];
+                                            float[][] output = new float[1][512];
                                             tflite.run(input, output);
 
                                             if (isEnrolling) {
@@ -417,16 +547,13 @@ public class MainActivity extends AppCompatActivity {
                                                 if (cedulaEncontrada != null) {
                                                     obtenerUbicacionYRegistrar(cedulaEncontrada);
                                                 } else {
-                                                    Toast.makeText(MainActivity.this,
-                                                            "El usuario no existe",
-                                                            Toast.LENGTH_LONG).show();
+                                                    runOnUiThread(() -> mostrarMensaje("Aviso", "El usuario no existe", "#801010"));
+
                                                 }
                                             }
 
                                         } else {
-                                            Toast.makeText(MainActivity.this,
-                                                    "Rostro demasiado pequeño o de baja calidad, intente de nuevo",
-                                                    Toast.LENGTH_SHORT).show();
+                                            runOnUiThread(() -> mostrarMensaje("Aviso", "Rostro demasiado pequeño o de baja calidad, intente de nuevo", "#801010"));
                                         }
                                     }
                                     image.close();
@@ -436,29 +563,41 @@ public class MainActivity extends AppCompatActivity {
                 });
     }
 
+    private Bitmap resizeExacto(Bitmap src, int size) {
+        Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        Rect destRect = new Rect(0, 0, size, size);
+        canvas.drawBitmap(src, null, destRect, new Paint(Paint.FILTER_BITMAP_FLAG));
+        return out;
+    }
+
 
     private void enrolar(float[] embedding) {
         embedding = funsion.l2Normalize(embedding);
         embeddingsBuffer[captureCount] = embedding;
         captureCount++;
-        Toast.makeText(this, "Foto " + captureCount + " guardada", Toast.LENGTH_SHORT).show();
-        if (captureCount == 4) {
-            //float[] promedio = calcularPromedio(embeddingsBuffer);
-            consecutivo++;
-            saveUser(cedulaU,nombre, embeddingsBuffer);
-            Toast.makeText(this, "Usuario enrolado correctamente", Toast.LENGTH_LONG).show();
+
+        // ← Sincroniza el overlay con el progreso real
+        faceGuideOverlay.setCaptureCount(captureCount);
+
+        if (captureCount < 4) {
+            Toast.makeText(this,
+                    "✓ Foto " + captureCount + "/4 — " + instrucciones[captureCount],
+                    Toast.LENGTH_LONG).show();
+        } else {
+            saveUser(cedulaU, nombre, embeddingsBuffer);
+            Toast.makeText(this, "✅ Usuario enrolado", Toast.LENGTH_LONG).show();
             isEnrolling = false;
             captureCount = 0;
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                finish();
-            }, 1500); // 1.5 segundos para que el usuario vea el mensaje
+            faceGuideOverlay.setCaptureCount(0);
+            new Handler(Looper.getMainLooper()).postDelayed(this::finish, 1500);
         }
     }
 
     private void loadModel() {
         try {
             AssetFileDescriptor fileDescriptor =
-                    getAssets().openFd("facenet.tflite");
+                    getAssets().openFd("facenet_512.tflite");
 
             FileInputStream inputStream =
                     new FileInputStream(fileDescriptor.getFileDescriptor());
@@ -484,6 +623,7 @@ public class MainActivity extends AppCompatActivity {
     private void saveUser(String cedula,String nombre, float[][] embeddings) {
         SQLiteDatabase db = dbHelper.getWritableDatabase();
         StringBuilder sb = new StringBuilder();
+        int hora = calendar.get(Calendar.HOUR_OF_DAY);
 
         for (int i = 0; i < embeddings.length; i++) {
             float[] emb = embeddings[i];
@@ -499,14 +639,24 @@ public class MainActivity extends AppCompatActivity {
         values.put("nombre", nombre);
         values.put("embedding", sb.toString());
 
-        db.insert("users", null, values);
+        if (hora > 8 && hora<18) {
+            db.insert("users", null, values);
+        }else {
+            db.insert("users2", null, values);
+        }
         db.close();
     }
 
 
     private boolean validacion(String cedula){
         SQLiteDatabase db = dbHelper.getReadableDatabase();
-        Cursor cursor = db.rawQuery("SELECT COUNT(*) FROM users where cedula =?", new String[]{cedula});
+        int hora = calendar.get(Calendar.HOUR_OF_DAY);
+        Cursor cursor;
+        if (hora > 8 && hora<18) {
+             cursor = db.rawQuery("SELECT COUNT(*) FROM users where cedula =?", new String[]{cedula});
+        }else {
+             cursor = db.rawQuery("SELECT COUNT(*) FROM users2 where cedula =?", new String[]{cedula});
+        }
         boolean validador=false;
         if (cursor.moveToFirst()) {
             validador = cursor.getInt(0) > 0;
@@ -521,7 +671,14 @@ public class MainActivity extends AppCompatActivity {
     private String findMatchingUser(float[] newEmbedding) {
         newEmbedding = funsion.l2Normalize(newEmbedding);
         SQLiteDatabase db = dbHelper.getReadableDatabase();
-        Cursor cursor = db.rawQuery("SELECT cedula, nombre, embedding FROM users", null);
+
+        int hora = calendar.get(Calendar.HOUR_OF_DAY);
+        Cursor cursor;
+        if (hora > 8 && hora<18) {
+            cursor = db.rawQuery("SELECT cedula, nombre, embedding FROM users", null);
+        }else {
+            cursor = db.rawQuery("SELECT cedula, nombre, embedding FROM users2", null);
+        }
 
         String matchedCedula = null;
         float bestScore = Float.MAX_VALUE; // menor es mejor
@@ -555,7 +712,7 @@ public class MainActivity extends AppCompatActivity {
                     " CosSim: " + maxCosineSim);
 
             //  Validar que ESTE usuario cumple los umbrales
-            if (minDistance < 0.58f && avgDistance < 0.72f && maxCosineSim > 0.84f) {
+            if (minDistance < 0.62f && avgDistance < 0.74f && maxCosineSim > 0.82f) {
                 //  Elegir el mejor candidato por score combinado
                 float score = minDistance - maxCosineSim; // menor distancia + mayor similitud
                 if (score < bestScore) {
@@ -587,7 +744,7 @@ public class MainActivity extends AppCompatActivity {
         // Header azul
         android.widget.LinearLayout header = new android.widget.LinearLayout(this);
         header.setOrientation(android.widget.LinearLayout.VERTICAL);
-        header.setBackgroundColor(android.graphics.Color.parseColor("#1A3A5C"));
+        header.setBackgroundColor(android.graphics.Color.parseColor("#801010"));
         header.setPadding(60, 50, 60, 40);
 
         // Ícono en círculo
@@ -725,7 +882,7 @@ public class MainActivity extends AppCompatActivity {
         btnAceptar.setTextColor(android.graphics.Color.WHITE);
         btnAceptar.setTextSize(13f);
         btnAceptar.setTypeface(null, android.graphics.Typeface.BOLD);
-        btnAceptar.setBackground(buildButtonDrawable("#1A3A5C", 12));
+        btnAceptar.setBackground(buildButtonDrawable("#801010", 12));
         android.widget.LinearLayout.LayoutParams acceptParams =
                 new android.widget.LinearLayout.LayoutParams(0,
                         android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -755,6 +912,7 @@ public class MainActivity extends AppCompatActivity {
         btnCancelar.setOnClickListener(v -> {
             isEnrolling = false;
             captureCount = 0;
+            faceGuideOverlay.setCaptureCount(0);
             nombre="";
             cedulaU="";
             dialog.dismiss();
@@ -784,9 +942,8 @@ public class MainActivity extends AppCompatActivity {
                         "Toma 4 fotos de " + nombreIngresado,
                         Toast.LENGTH_SHORT).show();
             }else{
-                Toast.makeText(this,
-                        "El documento ya se encuentra registrado en el sistema",
-                        Toast.LENGTH_SHORT).show();
+                runOnUiThread(() -> mostrarMensaje("Aviso", "El documento ya se encuentra registrado en el sistema", "#801010"));
+
             }
 
 
@@ -898,8 +1055,7 @@ public class MainActivity extends AppCompatActivity {
             public void onFailure(Call call, IOException e) {
                 runOnUiThread(() -> {
                     ocultarCargando();
-                    Toast.makeText(MainActivity.this,
-                            "Error de conexión", Toast.LENGTH_SHORT).show();
+                    runOnUiThread(() -> mostrarMensaje("Aviso", "Error de conexión", "#801010"));
                 });
             }
 
@@ -922,7 +1078,13 @@ public class MainActivity extends AppCompatActivity {
                         JSONObject json = new JSONObject(respBody);
                         boolean success = json.getBoolean("success");
                         String mensaje  = json.getString("mensaje");
-                        Toast.makeText(MainActivity.this, mensaje, Toast.LENGTH_LONG).show();
+                        String color;
+                        if(success){
+                            color="#10801F";
+                        }else{
+                            color="#801010";
+                        }
+                        runOnUiThread(() -> mostrarMensaje("Aviso", mensaje, color));
                         if(json.getBoolean("success")){
                             finish();
                         }
@@ -988,6 +1150,73 @@ public class MainActivity extends AppCompatActivity {
         if (loadingDialog != null && loadingDialog.isShowing()) {
             loadingDialog.dismiss();
         }
+    }
+
+
+    private void mostrarMensaje(String titulo, String mensaje, String colorHeader) {
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setBackgroundColor(android.graphics.Color.WHITE);
+
+        // Header con color
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setBackgroundColor(android.graphics.Color.parseColor(colorHeader));
+        header.setPadding(60, 50, 60, 40);
+
+        TextView titleView = new TextView(this);
+        titleView.setText(titulo);
+        titleView.setTextColor(android.graphics.Color.WHITE);
+        titleView.setTextSize(16f);
+        titleView.setTypeface(null, android.graphics.Typeface.BOLD);
+        titleView.setGravity(android.view.Gravity.CENTER);
+        header.addView(titleView);
+        container.addView(header);
+
+        // Cuerpo con el mensaje
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(60, 50, 60, 30);
+        body.setBackgroundColor(android.graphics.Color.WHITE);
+
+        TextView msgView = new TextView(this);
+        msgView.setText(mensaje);
+        msgView.setTextColor(android.graphics.Color.parseColor("#1A3A5C"));
+        msgView.setTextSize(14f);
+        msgView.setGravity(android.view.Gravity.CENTER);
+        body.addView(msgView);
+
+        // Botón Aceptar
+        android.widget.Button btnAceptar = new android.widget.Button(this);
+        btnAceptar.setText("Aceptar");
+        btnAceptar.setTextColor(android.graphics.Color.WHITE);
+        btnAceptar.setTypeface(null, android.graphics.Typeface.BOLD);
+        btnAceptar.setBackground(buildButtonDrawable(colorHeader, 12));
+        LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        btnParams.topMargin = 40;
+        btnAceptar.setLayoutParams(btnParams);
+        btnAceptar.setPadding(0, 28, 0, 28);
+        body.addView(btnAceptar);
+
+        container.addView(body);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setView(container)
+                .setCancelable(false)
+                .create();
+
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+            dialog.getWindow().setLayout(
+                    (int)(getResources().getDisplayMetrics().widthPixels * 0.85f),
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+
+        btnAceptar.setOnClickListener(v -> dialog.dismiss());
+        dialog.show();
     }
 
 
